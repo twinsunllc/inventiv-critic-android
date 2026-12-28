@@ -101,6 +101,7 @@ jobs:
           QUARANTINE_DAYS=7
           NOW=$(date +%s)
           FAILED=0
+          UNKNOWN=0
 
           # --- Load quarantine allowlist ---
           ALLOWLIST_FILE=".github/quarantine-allowlist.yml"
@@ -131,6 +132,11 @@ jobs:
             | tr -d '"' \
             | sort -u)
 
+          if [ -z "$DEPS" ]; then
+            echo "::error::No dependencies found in the Gradle files."
+            exit 1
+          fi
+
           for DEP in $DEPS; do
             GROUP=$(echo "$DEP" | cut -d: -f1)
             ARTIFACT=$(echo "$DEP" | cut -d: -f2)
@@ -141,23 +147,23 @@ jobs:
               continue
             fi
 
-            # Use Maven Central search API for timestamp
-            SEARCH_URL="https://search.maven.org/solrsearch/select?q=g:${GROUP}+AND+a:${ARTIFACT}+AND+v:${VERSION}&rows=1&wt=json"
-            RESPONSE=$(curl -sf "$SEARCH_URL" 2>/dev/null || true)
-
-            if [ -z "$RESPONSE" ]; then
-              echo "  ⚠ Could not fetch info for $GROUP:$ARTIFACT:$VERSION"
+            # The POM's Last-Modified header is its publish date. AndroidX and Material
+            # are on Google's Maven repository, everything else on Maven Central.
+            POM="$(echo "$GROUP" | tr . /)/$ARTIFACT/$VERSION/$ARTIFACT-$VERSION.pom"
+            PUBLISHED=""
+            for REPO in https://repo1.maven.org/maven2 https://dl.google.com/dl/android/maven2; do
+              HEADERS=$(curl -sfI --max-time 10 --retry 3 "$REPO/$POM" 2>/dev/null) || continue
+              PUBLISHED=$(echo "$HEADERS" | tr -d '\r' | sed -n 's/^[Ll]ast-[Mm]odified: //p')
+              if [ -n "$PUBLISHED" ]; then break; fi
+            done
+            PUB_EPOCH=0
+            if [ -n "$PUBLISHED" ]; then PUB_EPOCH=$(date -d "$PUBLISHED" +%s 2>/dev/null || echo 0); fi
+            if [ "$PUB_EPOCH" -eq 0 ]; then
+              echo "  ? UNKNOWN: no publish date found for $GROUP:$ARTIFACT:$VERSION"
+              UNKNOWN=$((UNKNOWN + 1))
               continue
             fi
 
-            TIMESTAMP=$(echo "$RESPONSE" | jq -r '.response.docs[0].timestamp // empty')
-            if [ -z "$TIMESTAMP" ]; then
-              echo "  ⚠ No timestamp found for $GROUP:$ARTIFACT:$VERSION"
-              continue
-            fi
-
-            # Maven Central timestamp is in milliseconds
-            PUB_EPOCH=$((TIMESTAMP / 1000))
             AGE_DAYS=$(( (NOW - PUB_EPOCH) / 86400 ))
 
             if [ "$AGE_DAYS" -lt "$QUARANTINE_DAYS" ]; then
@@ -171,6 +177,12 @@ jobs:
           if [ "$FAILED" -eq 1 ]; then
             echo ""
             echo "::error::One or more dependencies were published within the last $QUARANTINE_DAYS days. See above for details."
+            exit 1
+          fi
+
+          if [ "$UNKNOWN" -gt 0 ]; then
+            echo ""
+            echo "::error::Could not confirm the age of $UNKNOWN package(s), listed above. Re-run the job if a registry was unavailable."
             exit 1
           fi
 
